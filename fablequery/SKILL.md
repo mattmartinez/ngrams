@@ -1,9 +1,9 @@
 ---
 name: fablequery
-description: Hand an engineering problem to a Fable subagent for a well-scoped adversarial review backed by evidence. The prompt says plainly what the system is, who owns it and what the work does, carries sanitized data, and asks for a saved review. Use for a rigorous second opinion on reliability, performance, forensics, security or integrity work on systems you own or are authorized to test. NOT a way to get help on work that isn't legitimate.
+description: Hand an engineering problem to a Fable 5.2 subagent for a well-scoped adversarial review backed by evidence. The prompt says plainly what the system is, who owns it and what the work does, carries sanitized data, and asks for a saved review. Use for a rigorous second opinion on reliability, performance, forensics, security or integrity work on systems you own or are authorized to test. NOT a way to get help on work that isn't legitimate.
 ---
 
-# fablequery — a well-scoped adversarial review from Fable
+# fablequery — a well-scoped adversarial review from Fable 5.2
 
 ## The principle — read this first
 The subagent decides for itself whether to help. Your job is to give it what it needs to decide well:
@@ -56,8 +56,19 @@ The script only knows patterns. It cannot know that a hostname, customer name or
 name is private. Read the sanitized output yourself before it goes into the prompt, and remove what
 the script could not recognize.
 
+### 4. Pin Fable 5.2
+Run the script; do not read it:
+
+```bash
+python3 -I scripts/ensure_agent.py
+```
+
+It prints the subagent name. Call the Agent tool with that `subagent_type` and no `model` parameter.
+
+Do not pass `model: fable`. The Agent tool takes an alias only, and `fable` follows the parent conversation's Fable version (Fable 5 in a Claude apps gateway session). The script installs a definition with `model: claude-fable-5-2` under `~/.claude/agents/`. It does not overwrite a file that names a different model. A gateway that does not serve that ID rejects the call. If the script exits non-zero, show the user its stderr and stop.
+
 ## Build the query — the checklist
-Construct the Fable subagent call (Agent tool, `model: fable`) with these elements:
+Construct the Fable 5.2 subagent call (the name from step 4, no `model` parameter) with these elements:
 
 1. **Ownership and authorization, first, in specifics** — the facts from step 1, and the
    authorization from step 2 if a third-party system is involved.
