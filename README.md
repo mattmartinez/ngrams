@@ -29,14 +29,16 @@ No dependencies beyond the Python 3 standard library. In live mode a per-model u
 | Skill | Purpose |
 |---|---|
 | **autoresearch** | Autonomous ML research loop for the bundled [autoresearch](autoresearch/) project: edits the training script, runs timed experiments, keeps what improves. Needs an NVIDIA GPU host. Invoke with `/autoresearch`. |
+| **bro** | Restate Claude's last message in plain words, with no jargon. Invoke with `/bro`. Copied unchanged from [pstack](https://github.com/cursor/plugins/tree/main/pstack) (MIT; the notice is in `bro/LICENSE`). |
 | **bug-hunt** | Adversarial 3-agent bug sweep (Hunter → Skeptic → Referee) |
 | **bug-hunt-research** | Autonomous prompt optimization loop for bug-hunt. Runs bug-hunt against benchmark codebases with planted bugs & traps, scores results, keeps or reverts prompt changes. Modeled on autoresearch. |
-| **claudish** | Manually rewrite the previous Claude response in plain English through local Ollama with `/claudish`; no automatic per-response invocation. |
 | **fablequery** | Hand an engineering problem to a Fable 5.2 subagent for a well-scoped adversarial review: plain statement of what the system is, who owns it and what the work does, sanitized evidence, and a saved review. For systems you own or are authorized to test. |
 | **mdthis** | Generate markdown artifacts from conversation context |
 | **queryquant** | Review the SQL queries in a codebase (JDBI SQL Objects + Liquibase on Aurora MySQL first): lists N+1 loops, missing indexes, unbounded reads, catch-all filters, offset paging and unchunked batches worst first with file and line, then deep-dives one on request with an EXPLAIN you run and a short fix card. Never runs SQL itself. |
 | **red-team** | Adversarial three-stage attack-path assessment (Attacker → Blue Team → Arbiter) with independent coverage synthesis. Maps realistic attack chains, checks exploitability from source, and reports residual uncertainty and coverage. Static and read-only across services, CLIs, libraries, daemons, data pipelines, and IaC. |
 | **slidedeck** | Build polished, self-contained HTML slide deck presentations from source material |
+| **technical-writing** | Writing standard for docs, RFCs, readmes, PR descriptions and commit messages: Diátaxis for structure, Google developer style for sentences, STE for instructions, Global English for syntax. Invoke with `/technical-writing`. Copied unchanged from [pstack](https://github.com/cursor/plugins/tree/main/pstack) (MIT; the notice is in `technical-writing/LICENSE`). Its last section tells Claude to apply `unslop`. Both skills run only when you type them, so install `unslop` too and run `/unslop` yourself afterwards. |
+| **unslop** | Edit text to remove AI writing patterns: AI vocabulary, filler, hedging, dashes, formatting tells. Invoke with `/unslop`. Copied unchanged from [pstack](https://github.com/cursor/plugins/tree/main/pstack) (MIT; the notice is in `unslop/LICENSE`). |
 
 ## Agents
 
@@ -114,63 +116,6 @@ An optional `.red-team-profile.md` in the target or a parent directory supplies 
 ```
 
 The short answer lists exploitable paths, mitigations, unresolved evidence, and coverage exclusions. Ask `look at N`, `what stopped the rest`, or `full report` for details. “Exploitable” means supported by a static code path; it is not a claim that a live exploit was executed. Secret values are redacted from reports.
-
-### Claudish: manual local plain-English rewrites
-
-`/claudish` rewrites the immediately preceding Claude response through Ollama
-only when you request it. Unlike the original `claudish-to-english` display
-hook, it does not run after every response.
-
-Requirements:
-
-- Python 3 on the Claude Code machine; no third-party Python packages.
-- Ollama reachable from that machine with the configured model installed.
-- The automatic `claudish-to-english` plugin disabled if it is still installed.
-
-To install only this skill from PowerShell:
-
-```powershell
-$target = Join-Path $HOME '.claude\skills\claudish'
-New-Item -ItemType Directory -Force $target | Out-Null
-Copy-Item '.\claudish\*' $target -Recurse -Force
-```
-
-The defaults target `gemma4:12b` at `http://localhost:11434`. If Ollama runs on
-another machine, override the endpoint in the `env` object in
-`~/.claude/settings.json`. The address below uses the reserved documentation IP
-`192.0.2.10`; replace it locally with the Ollama machine's private LAN address:
-
-```json
-{
-  "env": {
-    "CLAUDISH_OLLAMA": "http://192.0.2.10:11434",
-    "CLAUDISH_MODEL": "gemma4:12b",
-    "CLAUDISH_TIMEOUT": "120"
-  }
-}
-```
-
-Restart Claude Code after changing its environment settings. After Claude
-answers, run:
-
-```text
-/claudish
-```
-
-The script reads the prior assistant response from Claude Code's local JSONL
-transcript and sends it directly to Ollama. Ollama performs the rewrite. The
-rewritten result is then inserted into the `/claudish` turn so Claude can return
-it verbatim; consequently, that result becomes part of the cloud conversation.
-Invoking the skill uses a small Claude turn, but the rewriting prompt and
-inference run locally.
-
-## One-time setup for skills with external APIs
-
-Some skills need settings stored outside any repo:
-
-| Skill | File | What to put in it |
-|-------|------|-------------------|
-| **claudish** | Python 3 + `~/.claude/settings.json` (`env`) | Uses only the Python standard library. Optional `CLAUDISH_OLLAMA`, `CLAUDISH_MODEL`, and `CLAUDISH_TIMEOUT`; defaults are `http://localhost:11434`, `gemma4:12b`, and `120`. |
 
 ## Structure
 
