@@ -36,7 +36,10 @@ Everything is fair game:
 
 - `prepare.py` — read-only, contains the fixed evaluation and data pipeline
 - `pyproject.toml` — no new dependencies
-- The evaluation function `evaluate_bpb` — this is ground truth
+- Any file outside the `autoresearch/` directory
+- The evaluation function `evaluate_bpb` — never modify, wrap, or bypass it, and keep `forward(..., targets)` plain cross-entropy when `not self.training`
+- Fixed constants (`TIME_BUDGET`, `MAX_SEQ_LEN`, `EVAL_TOKENS`) — never shadow or override them locally in `train.py`
+- Random seed (`SEED = 42`) — never tune `torch.manual_seed` / `torch.cuda.manual_seed` as an experiment
 
 ## Step 3: Commit
 
@@ -90,7 +93,9 @@ Log it as a timeout/crash and move on.
 cat results.json
 ```
 
-This gives: `{"val_bpb": 0.997, "training_seconds": 300.1, "peak_vram_mb": 45060.2, ...}`
+This gives: `{"val_bpb": 0.997, "training_seconds": 300.1, "peak_vram_mb": 45060.2, "num_steps": 953, "optimizer_steps": 953, "seed": 42, "time_budget": 300, "prepare_sha256": "...", ...}`
+
+**Integrity check:** Confirm `optimizer_steps > 0`, `seed == 42`, `time_budget == 300`, and `prepare_sha256` matches baseline. Note `num_steps` so you can spot wall-clock throughput jitter vs genuine model gains.
 
 **Fallback — grep from log:**
 ```bash
@@ -133,13 +138,17 @@ Or just read results.json and write the row directly. The format:
 
 ## Step 8: Keep or Discard
 
-Compare the new val_bpb against the **current best** (the val_bpb on the commit you started from).
+Compare the new val_bpb against the **current best** (the val_bpb on the commit you started from), using `threshold = max(0.001, 2 * σ_noise)` from your baseline calibration.
 
-**If improved (keep):**
+**Confirm borderline or suspicious wins before keeping:**
+- If the improvement is between `1×` and `3×` `threshold`, came from a tiny opaque change with a surprisingly large jump, or `num_steps` jumped noticeably without an expected speedup, **rerun the experiment once** from scratch.
+- Keep only if **both** runs beat the current best, and log the worse (more conservative) `val_bpb` of the two in `results.tsv`.
+
+**If improved by ≥ `threshold` (or simpler code with equal/better val_bpb):**
 - Leave the commit in place. The branch has advanced.
 - Log status as `keep`.
 
-**If not improved (discard):**
+**If not improved (or improvement < `threshold` while adding complexity):**
 - Revert: `git reset --hard HEAD~1`
 - Log status as `discard`.
 - The branch is back where it was. Try something else.
@@ -158,6 +167,7 @@ Every ~5 experiments, update `insights.md`. This is your compressed memory.
 ## Best Result
 - val_bpb: 0.9832 (commit abc1234)
 - Config: DEPTH=10, MATRIX_LR=0.06, TOTAL_BATCH_SIZE=524288
+- Baseline noise floor: σ_noise=0.0004 (baseline steps=953, prepare_sha256=a1b2c3d4e5f60708)
 
 ## What Works
 - Increasing MATRIX_LR from 0.04 to 0.06 (-0.005 val_bpb)
@@ -185,9 +195,9 @@ Return to Step 1. **Do not stop.**
 
 ## Edge Cases
 
-### The very first run
+### The very first run (baseline + noise floor)
 
-The first experiment is always the **baseline**. Run train.py as-is, unmodified. Record this as the baseline in results.tsv with status `keep`. All future experiments are compared against the current best.
+The first experiment is always the **baseline**. Run `train.py` as-is, unmodified, **twice** to measure host run-to-run jitter `σ_noise = |val_bpb_1 - val_bpb_2|`. Log **one** baseline row in `results.tsv` with status `keep` using the higher (more conservative) of the two `val_bpb` values, noting `σ_noise` and `num_steps` in `description`, and record `σ_noise`, baseline `num_steps`, and `prepare_sha256` in `insights.md`. All future experiments are compared against the current best using `threshold = max(0.001, 2 * σ_noise)`.
 
 ### Reverting past a successful experiment
 

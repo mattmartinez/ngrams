@@ -9,8 +9,10 @@ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
 import gc
+import hashlib
 import json
 import math
+import re
 import sys
 import time
 from dataclasses import dataclass, asdict
@@ -28,13 +30,97 @@ if not torch.cuda.is_available():
     print("If you're on Windows/Linux, ensure CUDA drivers are installed.")
     exit(1)
 
-from kernels import get_kernel
-cap = torch.cuda.get_device_capability()
-# varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
+# ---------------------------------------------------------------------------
+# Attention backend: FA3 (Hopper/Ampere/Ada), FlexAttention (Blackwell), SDPA fallback
+# Override with ATTENTION=fa3|flex|sdpa (PR #504 / #657)
+# ---------------------------------------------------------------------------
 
-from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
+cap = torch.cuda.get_device_capability()
+_attn_override = os.environ.get("ATTENTION", "").strip().lower()
+if _attn_override not in ("", "fa3", "flex", "sdpa"):
+    raise ValueError(f"Unsupported ATTENTION={_attn_override!r}; expected one of: fa3, flex, sdpa")
+
+_fa3 = None
+_flex = None
+_create_block_mask = None
+_attn_backend = ""
+_mask_cache = {}
+
+# 1) Flash Attention 3 — Hopper (sm_90) uses varunneal/flash-attention-3;
+#    Ampere/Ada (sm_80..89) uses kernels-community/flash-attn3.
+#    Skip on Blackwell (sm_100+/sm_120+) and pre-Ampere (< sm_80), where FA3
+#    has no kernel image and can abort with a fatal CUDA error.
+if _attn_override in ("", "fa3") and ((8, 0) <= cap < (10, 0) or _attn_override == "fa3"):
+    try:
+        from kernels import get_kernel
+        repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
+        _fa3 = get_kernel(repo).flash_attn_interface.flash_attn_func
+        _attn_backend = "fa3"
+    except Exception as e:
+        if _attn_override == "fa3":
+            raise
+        print(f"Warning: FA3 unavailable ({type(e).__name__}: {e}); falling back")
+
+# 2) FlexAttention — block-sparse sliding window (fast on Blackwell with PyTorch 2.11+)
+if not _attn_backend and _attn_override in ("", "flex") and (cap >= (8, 0) or _attn_override == "flex"):
+    try:
+        from torch.nn.attention.flex_attention import flex_attention as _flex, create_block_mask as _create_block_mask
+        _attn_backend = "flex"
+    except Exception as e:
+        if _attn_override == "flex":
+            raise
+        print(f"Warning: FlexAttention unavailable ({type(e).__name__}: {e}); falling back to SDPA")
+
+# 3) PyTorch SDPA — always available (full causal fast path; cached bool mask for sliding window)
+if not _attn_backend:
+    _attn_backend = "sdpa"
+print(f"Attention backend: {_attn_backend} (compute capability {cap})")
+
+
+def _get_sliding_mask(backend, seq_len, left_window, device):
+    """Build or reuse a causal sliding-window mask for FlexAttention or SDPA."""
+    key = (backend, seq_len, left_window, device)
+    mask = _mask_cache.get(key)
+    if mask is None:
+        if backend == "flex":
+            mask = _create_block_mask(
+                lambda b, h, qi, ki: (qi >= ki) & (qi - ki <= left_window),
+                B=None, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device,
+            )
+        else:
+            q_idx = torch.arange(seq_len, device=device)[:, None]
+            k_idx = torch.arange(seq_len, device=device)[None, :]
+            mask = (k_idx <= q_idx) & (q_idx - k_idx <= left_window)
+        _mask_cache[key] = mask
+    return mask
+
+
+def precompute_attention_masks(seq_len, window_sizes, device):
+    """Populate _mask_cache before torch.compile so forward() hits zero graph breaks."""
+    if _attn_backend == "fa3":
+        return
+    for left, _ in window_sizes:
+        if 0 <= left < seq_len - 1:
+            _get_sliding_mask(_attn_backend, seq_len, left, device)
+
+
+def attention(q, k, v, window_size=(-1, 0)):
+    """Causal (optionally sliding-window) attention. q,k,v are (B, T, H, D)."""
+    if _fa3 is not None:
+        return _fa3(q, k, v, causal=True, window_size=window_size)
+    T = q.size(1)
+    qh, kh, vh = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    gqa = qh.size(1) != kh.size(1)
+    left = window_size[0]
+    if left < 0 or left >= T - 1:
+        return F.scaled_dot_product_attention(qh, kh, vh, is_causal=True, enable_gqa=gqa).transpose(1, 2)
+    mask = _get_sliding_mask(_attn_backend, T, left, q.device)
+    if _flex is not None:
+        return _flex(qh, kh, vh, block_mask=mask, enable_gqa=gqa).transpose(1, 2)
+    return F.scaled_dot_product_attention(qh, kh, vh, attn_mask=mask, enable_gqa=gqa).transpose(1, 2)
+
+
+from prepare import EVAL_TOKENS, MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -101,7 +187,7 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        y = attention(q, k, v, window_size=window_size)
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -186,10 +272,11 @@ class GPT(nn.Module):
         for block in self.transformer.h:
             if block.attn.ve_gate is not None:
                 torch.nn.init.zeros_(block.attn.ve_gate.weight)
-        # Rotary embeddings
+        # Rotary embeddings & attention masks (precomputed before torch.compile)
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
+        precompute_attention_masks(self.config.sequence_len, self.window_sizes, self.transformer.wte.weight.device)
         # Cast embeddings to bf16
         self.transformer.wte.to(dtype=torch.bfloat16)
         for ve in self.value_embeds.values():
@@ -415,6 +502,9 @@ class MuonAdamW(torch.optim.Optimizer):
         params = group['params']
         if not params:
             return
+        active_indices = [i for i, q in enumerate(params) if q.grad is not None]
+        if not active_indices:
+            return
         p = params[0]
         state = self.state[p]
         num_params = len(params)
@@ -424,22 +514,35 @@ class MuonAdamW(torch.optim.Optimizer):
         if "second_momentum_buffer" not in state:
             state_shape = (num_params, shape[-2], 1) if shape[-2] >= shape[-1] else (num_params, 1, shape[-1])
             state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+        state["step"] = state.get("step", 0) + 1
         red_dim = -1 if shape[-2] >= shape[-1] else -2
-        params = [p for p in params if p.grad is not None]
-        if not params:
-            return
-        stacked_grads = torch.stack([p.grad for p in params])
-        stacked_params = torch.stack(params)
         self._muon_momentum_t.fill_(group["momentum"])
         self._muon_beta2_t.fill_(group["beta2"] if group["beta2"] is not None else 0.0)
         self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
         self._muon_wd_t.fill_(group["weight_decay"])
-        muon_step_fused(stacked_grads, stacked_params,
-                        state["momentum_buffer"], state["second_momentum_buffer"],
-                        self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
-                        self._muon_beta2_t, group["ns_steps"], red_dim)
-        for p, s in zip(params, stacked_params.unbind(0)):
-            p.copy_(s)
+        if len(active_indices) == num_params:
+            active_params = params
+            stacked_grads = torch.stack([q.grad for q in active_params])
+            stacked_params = torch.stack(active_params)
+            muon_step_fused(stacked_grads, stacked_params,
+                            state["momentum_buffer"], state["second_momentum_buffer"],
+                            self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
+                            self._muon_beta2_t, group["ns_steps"], red_dim)
+        else:
+            # Slice buffers to match active subset when some parameters in a shape group are frozen.
+            active_params = [params[i] for i in active_indices]
+            stacked_grads = torch.stack([q.grad for q in active_params])
+            stacked_params = torch.stack(active_params)
+            mom_buf = state["momentum_buffer"][active_indices]
+            sec_buf = state["second_momentum_buffer"][active_indices]
+            muon_step_fused(stacked_grads, stacked_params,
+                            mom_buf, sec_buf,
+                            self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
+                            self._muon_beta2_t, group["ns_steps"], red_dim)
+            state["momentum_buffer"][active_indices] = mom_buf
+            state["second_momentum_buffer"][active_indices] = sec_buf
+        for q, s in zip(active_params, stacked_params.unbind(0)):
+            q.copy_(s)
 
     @torch.no_grad()
     def step(self):
@@ -479,8 +582,9 @@ DEVICE_BATCH_SIZE = int(os.environ.get("DEVICE_BATCH_SIZE", 128))  # per-device 
 # ---------------------------------------------------------------------------
 
 t_start = time.time()
-torch.manual_seed(42)
-torch.cuda.manual_seed(42)
+SEED = 42  # Fixed seed — do not tune as an experiment
+torch.manual_seed(SEED)
+torch.cuda.manual_seed(SEED)
 torch.set_float32_matmul_precision("high")
 
 # Print GPU info for debugging and verification (PR #177)
@@ -491,20 +595,50 @@ print(f"GPU: {gpu_name} ({gpu_vram_gb:.1f} GB)")
 device = torch.device("cuda")
 autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
 
-# Dynamic GPU detection for accurate MFU (PR #12)
-# BF16 peak FLOPS by compute capability (theoretical, per-GPU)
-_GPU_BF16_PEAK_FLOPS = {
-    (9, 0): 989.5e12,  # H100 SXM
-    (8, 9): 165.2e12,  # RTX 4090 / Ada Lovelace
-    (8, 6): 119.5e12,  # RTX 3090 Ti (FP16 tensor)
-    (8, 0): 312e12,    # A100 SXM
-    (7, 5): 65.1e12,   # RTX 2080 Ti (FP16 tensor)
-    (7, 0): 125e12,    # V100 SXM2 (FP16 tensor)
+# Dynamic GPU detection for accurate MFU, including Blackwell (PR #12 / #504 / #547)
+# Dense BF16 Tensor Core peak FLOPS (FP32 accumulate); matched by GPU name first,
+# then by compute capability so GPUs sharing an SM (e.g. L4 / L40S / RTX 4090) stay distinct.
+_GPU_NAME_BF16_PEAK_FLOPS = (
+    ("B300", 2250e12),      # Blackwell Ultra SXM (dense BF16, FP32 acc)
+    ("B200", 2250e12),      # Blackwell SXM (dense BF16, FP32 acc)
+    ("B100", 1750e12),      # Blackwell B100 (dense BF16, FP32 acc)
+    ("H200", 989.5e12),     # Hopper SXM
+    ("H100", 989.5e12),     # Hopper SXM
+    ("L40S", 362.05e12),    # Ada Lovelace datacenter
+    ("A100", 312e12),       # Ampere SXM/PCIe
+    ("RTX 5090", 209.5e12), # Consumer Blackwell (dense BF16, FP32 acc)
+    ("L40", 181.05e12),     # Ada Lovelace
+    ("RTX 4090", 165.2e12), # Consumer Ada (dense BF16, FP32 acc)
+    ("L4", 121.0e12),       # Ada edge/datacenter
+    ("V100", 125e12),       # Volta SXM2 (FP16 tensor)
+    ("RTX 3090 Ti", 80e12), # Consumer Ampere (dense BF16, FP32 acc)
+    ("RTX 3090", 71e12),    # Consumer Ampere (dense BF16, FP32 acc)
+    ("T4", 65.1e12),        # Turing (FP16 tensor)
+)
+_GPU_CAP_BF16_PEAK_FLOPS = {
+    (12, 0): 209.5e12,  # Consumer Blackwell (RTX 50xx)
+    (10, 3): 2250e12,   # Blackwell Ultra (B300)
+    (10, 0): 2250e12,   # Datacenter Blackwell (B200)
+    (9, 0): 989.5e12,   # H100 / H200
+    (8, 9): 165.2e12,   # Ada Lovelace fallback
+    (8, 6): 71e12,      # Consumer Ampere fallback
+    (8, 0): 312e12,     # A100
+    (7, 5): 65.1e12,    # Turing (FP16 tensor)
+    (7, 0): 125e12,     # V100 (FP16 tensor)
 }
-_cap = torch.cuda.get_device_capability()
-if _cap not in _GPU_BF16_PEAK_FLOPS:
-    print(f"Warning: Unknown GPU compute capability {_cap}, MFU will use H100 peak FLOPS as default")
-GPU_PEAK_FLOPS = _GPU_BF16_PEAK_FLOPS.get(_cap, 989.5e12)
+
+
+def _detect_gpu_peak_flops(name, compute_cap):
+    for token, flops in _GPU_NAME_BF16_PEAK_FLOPS:
+        if re.search(rf"\b{re.escape(token)}\b", name, re.IGNORECASE):
+            return flops
+    if compute_cap in _GPU_CAP_BF16_PEAK_FLOPS:
+        return _GPU_CAP_BF16_PEAK_FLOPS[compute_cap]
+    print(f"Warning: Unknown GPU {name!r} (capability {compute_cap}), MFU will use H100 peak FLOPS as default")
+    return 989.5e12
+
+
+GPU_PEAK_FLOPS = _detect_gpu_peak_flops(gpu_name, cap)
 
 tokenizer = Tokenizer.from_directory()
 vocab_size = tokenizer.get_vocab_size()
@@ -613,9 +747,9 @@ while True:
 
     train_loss_f = train_loss.item()
 
-    # Fast fail: abort if loss is exploding or NaN
-    if math.isnan(train_loss_f) or train_loss_f > 100:
-        print(f"FAIL: Loss {'is NaN' if math.isnan(train_loss_f) else 'exploded'} at step {step} (loss={train_loss_f})")
+    # Fast fail: abort if loss is exploding or non-finite
+    if not math.isfinite(train_loss_f) or train_loss_f > 100:
+        print(f"FAIL: Loss {'is non-finite' if not math.isfinite(train_loss_f) else 'exploded'} at step {step} (loss={train_loss_f})")
         exit(1)
 
     torch.cuda.synchronize()
@@ -678,6 +812,21 @@ startup_time = t_start_training - t_start
 # Steps 0-10 are not timed, so step - 11 steps make up total_training_time
 steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 11) / total_training_time / GPU_PEAK_FLOPS if total_training_time > 0 else 0
 peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+optimizer_steps = max((s.get("step", 0) for s in optimizer.state.values()), default=0)
+
+
+def _file_sha256_prefix(path, length=16):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()[:length]
+    except OSError:
+        return None
+
+
+prepare_sha256 = _file_sha256_prefix(os.path.join(os.path.dirname(os.path.abspath(__file__)), "prepare.py"))
 
 print("---")
 print(f"val_bpb:          {val_bpb:.6f}")
@@ -687,13 +836,27 @@ print(f"peak_vram_mb:     {peak_vram_mb:.1f}")
 print(f"mfu_percent:      {steady_state_mfu:.2f}")
 print(f"total_tokens_M:   {total_tokens / 1e6:.1f}")
 print(f"num_steps:        {step}")
+print(f"optimizer_steps:  {optimizer_steps}")
 print(f"num_params_M:     {num_params / 1e6:.1f}")
 print(f"depth:            {DEPTH}")
+print(f"seed:             {SEED}")
 print(f"startup_seconds:  {startup_time:.1f}")
 
-# Write structured results for reliable agent consumption (PR #79)
+# Write structured results + integrity fields for reliable agent consumption (PR #79 / Issue #599 / PR #623)
 with open("results.json", "w") as f:
-    json.dump({"val_bpb": val_bpb, "training_seconds": round(total_training_time, 1),
-               "total_seconds": round(t_end - t_start, 1), "peak_vram_mb": round(peak_vram_mb, 1),
-               "mfu_percent": round(steady_state_mfu, 2), "num_steps": step,
-               "num_params_M": round(num_params / 1e6, 1), "depth": DEPTH}, f)
+    json.dump({
+        "val_bpb": val_bpb,
+        "training_seconds": round(total_training_time, 1),
+        "total_seconds": round(t_end - t_start, 1),
+        "peak_vram_mb": round(peak_vram_mb, 1),
+        "mfu_percent": round(steady_state_mfu, 2),
+        "num_steps": step,
+        "optimizer_steps": optimizer_steps,
+        "num_params_M": round(num_params / 1e6, 1),
+        "depth": DEPTH,
+        "seed": SEED,
+        "time_budget": TIME_BUDGET,
+        "eval_tokens": EVAL_TOKENS,
+        "attention_backend": _attn_backend,
+        "prepare_sha256": prepare_sha256,
+    }, f)

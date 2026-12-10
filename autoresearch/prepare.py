@@ -67,13 +67,23 @@ def download_single_shard(index):
     max_attempts = 5
     for attempt in range(1, max_attempts + 1):
         try:
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            temp_path = filepath + ".tmp"
-            with open(temp_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
+            with requests.get(url, stream=True, timeout=30) as response:
+                response.raise_for_status()
+                raw_len = response.headers.get("Content-Length")
+                # Only compare on-disk size against Content-Length when not transparently decoded
+                content_encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+                expected_size = int(raw_len) if (raw_len and raw_len.isdigit() and content_encoding in ("", "identity")) else 0
+                temp_path = filepath + ".tmp"
+                with open(temp_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            if expected_size > 0:
+                actual_size = os.path.getsize(temp_path)
+                if actual_size != expected_size:
+                    raise IOError(
+                        f"truncated download for {filename}: got {actual_size} bytes, expected {expected_size}"
+                    )
             os.rename(temp_path, filepath)
             print(f"  Downloaded {filename}")
             return True
@@ -360,6 +370,10 @@ def make_dataloader(tokenizer, B, T, split, buffer_size=1000):
     cpu_targets = cpu_buffer[B * T:].view(B, T)
     inputs = gpu_buffer[:B * T].view(B, T)
     targets = gpu_buffer[B * T:].view(B, T)
+    # The async H2D copy reads cpu_buffer when the GPU reaches it, so wait for
+    # the previous copy to finish before refilling cpu_buffer (PR #648 / #647).
+    copy_done = torch.cuda.Event()
+    copy_pending = False
 
     while True:
         for row_idx in range(B):
@@ -390,9 +404,13 @@ def make_dataloader(tokenizer, B, T, split, buffer_size=1000):
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
+        if copy_pending:
+            copy_done.synchronize()
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
         gpu_buffer.copy_(cpu_buffer, non_blocking=True)
+        copy_done.record()
+        copy_pending = True
         yield inputs, targets, epoch
 
 # ---------------------------------------------------------------------------

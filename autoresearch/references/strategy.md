@@ -139,7 +139,7 @@ If removing something gives equal val_bpb, that's a **win** — keep the simpler
 
 ## Plateau Escape Strategies
 
-When the last 5 experiments all failed to improve by ≥0.001:
+When the last 5 experiments all failed to improve by ≥ `max(0.001, 2 * σ_noise)`:
 
 ### Strategy 1: Structural leap
 Change something fundamental about the architecture:
@@ -178,7 +178,8 @@ Try the **opposite** of what seems right:
 | Changing 3+ things at once | Can't attribute improvements | One change per experiment |
 | Abandoning after one failure | Idea might work with different params | Try 2-3 variations |
 | Only tuning hyperparameters | Diminishing returns quickly | Alternate with architecture changes |
-| Trusting 0.0001 improvements | That's noise | Only trust ≥0.001 |
+| Trusting 0.0001 improvements | That's noise | Only trust ≥ `max(0.001, 2 * σ_noise)` and rerun borderline wins |
+| Tuning random seeds (`SEED`) | Pure luck, doesn't generalize | Keep `SEED = 42` fixed (Hard Rule) |
 | Over-optimizing LR for current architecture | Architecture change invalidates LR | Re-tune LR after architecture changes |
 | Never trying simplification | Missing easy wins | Every 5th experiment should simplify |
 | Ignoring VRAM growth | Eventually OOMs | Track memory, flag >20% growth |

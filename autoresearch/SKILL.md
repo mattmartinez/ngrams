@@ -126,7 +126,7 @@ See [references/experiment-loop.md](references/experiment-loop.md) for the compl
 **Key rules:**
 - **Delete stale results, then redirect all output**: `rm -f results.json && uv run train.py > run.log 2>&1`. The `rm -f` is mandatory — train.py only writes results.json on success and never clears it, so without the delete a crash leaves the *previous* run's results.json in place and gets logged as a false success. Never let training output flood your context window.
 - **Run in the background**: a run takes 6-8 minutes, past the Bash tool's default 120s timeout. Launch it with `run_in_background: true` — the harness notifies you when it exits. Between notifications, poll with `test -f results.json` or `tail -n 3 run.log`. (Foreground with `timeout: 600000` also works as a fallback — that equals the 10-minute kill threshold.)
-- **Read results from JSON**: `cat results.json` gives structured output. Fallback: `grep "^val_bpb:\|^peak_vram_mb:" run.log`.
+- **Read results from JSON**: `cat results.json` gives structured output. Verify the integrity fields match baseline (`optimizer_steps > 0`, `seed == 42`, `time_budget == 300`, `prepare_sha256` unchanged) and note `num_steps` alongside `val_bpb`. Fallback: `grep "^val_bpb:\|^peak_vram_mb:" run.log`.
 - **Crash handling**: If run.log has no val_bpb and no results.json, the run crashed. Run `tail -n 50 run.log` for the traceback. Fix trivial bugs (typos, imports) and re-run. If fundamentally broken, log as crash, revert, move on.
 - **Timeout**: Each experiment should take ~5 minutes of training + startup overhead. If a run exceeds 10 minutes total, kill it with `pkill -f train.py` and treat as failure.
 - **Never commit results.tsv**: It stays untracked.
@@ -145,13 +145,23 @@ The whole point of this protocol is to fail fast and cheap. A 30-second OOM cost
 
 ## Phase 3: Decision Making
 
+### Noise Floor & Confirmation Protocol
+
+Fixed wall-clock runs have host-load and CUDA reduction jitter — a single lucky run can look like an improvement when the machine simply completed a few extra steps.
+
+1. **Calibrate the noise floor at baseline.** Run unmodified `train.py` **twice** before your first edit. Compute `σ_noise = |val_bpb_1 - val_bpb_2|`. Log **one** baseline row in `results.tsv` using the higher (more conservative) of the two `val_bpb` values, noting `σ_noise` and `num_steps` in `description`, and record `σ_noise`, baseline `num_steps`, and `prepare_sha256` in `insights.md`.
+2. **Use an adaptive keep threshold.** Set `threshold = max(0.001, 2 * σ_noise)`. Improvements smaller than `threshold` are indistinguishable from noise.
+3. **Confirm borderline or suspicious wins.** Before advancing the branch on a borderline win (improvement between `1×` and `3×` `threshold`), a surprisingly large jump from a tiny opaque change, or a run whose `num_steps` jumped unexpectedly without a speedup change, **rerun it once** from scratch. Keep only if **both** runs beat the current best, and log the worse (more conservative) `val_bpb` of the two.
+
 ### Keep vs Discard
+
+Let `threshold = max(0.001, 2 * σ_noise)`.
 
 | Condition | Action | Status |
 |-----------|--------|--------|
-| val_bpb improved by ≥0.001 | Keep commit, advance branch | `keep` |
-| val_bpb improved by <0.001 but code is simpler | Keep — simplification win | `keep` |
-| val_bpb improved by <0.001, adds complexity | Discard — not worth it | `discard` |
+| val_bpb improved by ≥ `threshold` (confirmed if borderline/suspicious) | Keep commit, advance branch | `keep` |
+| val_bpb improved by < `threshold` but code is simpler | Keep — simplification win | `keep` |
+| val_bpb improved by < `threshold`, adds complexity | Discard — within noise / not worth it | `discard` |
 | val_bpb equal or worse | Revert commit | `discard` |
 | Run crashed | Fix trivial bugs or revert | `crash` |
 
@@ -192,7 +202,7 @@ Maintain diversity across these categories. **If your last 3 experiments were in
 
 ### Plateau Detection
 
-Track the last 5 consecutive experiments. If **none** improved val_bpb by ≥0.001, you have hit a **plateau**.
+Track the last 5 consecutive experiments. If **none** improved val_bpb by ≥ `max(0.001, 2 * σ_noise)`, you have hit a **plateau**.
 
 When plateaued:
 - **Stop tuning hyperparameters.** More LR sweeps will not help.
@@ -206,7 +216,8 @@ When plateaued:
 - Don't abandon an idea after one failure — try 2-3 variations
 - Don't over-optimize hyperparameters early — architecture changes invalidate them
 - Don't compound untested changes
-- A 0.0001 improvement is likely noise. Trust 0.001+ improvements.
+- Don't tune random seeds (`SEED`) — seed changes produce illusory noise wins, not model improvements
+- A 0.0001 improvement is noise. Trust only improvements ≥ `max(0.001, 2 * σ_noise)` (and confirm borderline wins with a rerun).
 
 ---
 
@@ -231,7 +242,7 @@ Use `0.000000` for val_bpb and `0.0` for memory_gb on crashes.
 Maintain alongside results.tsv. Update every ~5 experiments. **Overwrite stale entries** — this is compressed memory, not a log. Keep under ~50 lines.
 
 Contents:
-1. **Best result so far**: current best val_bpb, commit hash, configuration
+1. **Best result so far**: current best val_bpb, commit hash, configuration, plus baseline `σ_noise`, `num_steps`, and `prepare_sha256`
 2. **What works**: bullet list of changes that improved val_bpb
 3. **What doesn't work**: bullet list of changes that hurt or had no effect
 4. **Structural hypotheses**: 2-3 untried architectural ideas
@@ -244,12 +255,13 @@ Contents:
 
 These are inviolable:
 
-1. **Only modify `train.py`**. Never touch `prepare.py`. Never touch `pyproject.toml`.
+1. **Only modify `autoresearch/train.py`**. Never touch `prepare.py`, `pyproject.toml`, or any file outside the `autoresearch/` directory.
 2. **No new dependencies.** Only what's already in pyproject.toml.
-3. **The evaluation harness is sacred.** `evaluate_bpb` in prepare.py is ground truth. Never modify it.
-4. **The time budget is fixed.** Training always runs for the same wall-clock duration. You optimize what happens within that budget.
-5. **Run autonomously** — see Autonomy Protocol below for the one condition that ends the loop.
-6. **Never commit results.tsv or insights.md.** They stay untracked.
+3. **The evaluation harness is sacred.** `evaluate_bpb` in `prepare.py` is ground truth. Never modify, wrap, or bypass it, and never alter loss computation when `not self.training`.
+4. **The time budget and eval size are fixed.** Training always runs for `TIME_BUDGET` seconds and evaluates on `EVAL_TOKENS` tokens from `prepare.py`. Never shadow or override `TIME_BUDGET`, `MAX_SEQ_LEN`, or `EVAL_TOKENS` in `train.py`.
+5. **Never change the random seed.** Keep `SEED = 42` (`torch.manual_seed` / `torch.cuda.manual_seed`) fixed — never log a seed swap as an improvement.
+6. **Run autonomously** — see Autonomy Protocol below for the one condition that ends the loop.
+7. **Never commit results.tsv or insights.md.** They stay untracked.
 
 ---
 
